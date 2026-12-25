@@ -1,0 +1,92 @@
+name: Daily stock scan
+
+on:
+  schedule:
+    # KR: 16:30 KST (UTC 07:30) Mon-Fri, after KRX close
+    - cron: '30 7 * * 1-5'
+    # US: 07:30 KST next day (UTC 22:30) Mon-Fri, after US close
+    - cron: '30 22 * * 1-5'
+  workflow_dispatch:
+    inputs:
+      market:
+        description: 'Market to scan (KR / US / ALL)'
+        required: true
+        default: 'ALL'
+        type: choice
+        options:
+          - ALL
+          - KR
+          - US
+
+permissions:
+  contents: write
+
+concurrency:
+  group: stock-scan
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve market
+        id: mkt
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            M="${{ inputs.market }}"
+          elif [ "${{ github.event.schedule }}" = "30 7 * * 1-5" ]; then
+            M="KR"
+          elif [ "${{ github.event.schedule }}" = "30 22 * * 1-5" ]; then
+            M="US"
+          else
+            M="ALL"
+          fi
+          echo "market=$M" >> "$GITHUB_OUTPUT"
+          echo "Resolved market: $M"
+
+      - name: Run scanner
+        run: python scan.py --market "${{ steps.mkt.outputs.market }}"
+
+      - name: Commit and push scan results
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          existing=()
+          for f in scan_kr.json scan_us.json; do
+            if [ -f "$f" ]; then
+              existing+=("$f")
+            fi
+          done
+          if [ "${#existing[@]}" -eq 0 ]; then
+            echo "No scan output found"
+            exit 1
+          fi
+          git add -- "${existing[@]}"
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "chore: daily scan $(date -u +'%Y-%m-%d %H:%M UTC')"
+          for i in 1 2 3; do
+            if git pull --rebase --autostash origin main && git push origin HEAD:main; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "push failed after retries" >&2
+          exit 1
