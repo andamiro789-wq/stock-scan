@@ -30,6 +30,19 @@
   - `review` (매수 검토): `70 ≤ score ≤ 79` (strong 제외)
   - `near` (근접 상위 20): 나머지 중 `buyHits`, `score` 내림차순 상위 20종
 
+## 제외 필터 (2026-12-29 사용자 승인 — "스팩·정리매매 제외")
+
+아래 종목은 `strong`/`review`/`near`에서 빼고 `excluded`에 건수와 목록을 남깁니다.
+
+| 대상 | 조건 |
+|---|---|
+| 스팩(SPAC) | 종목명에 `스팩`·`기업인수목적` 또는 영문 `SPAC` 단어(대소문자 무시, 단어 경계). 미국 SPAC은 이름이 `... Acquisition Corp` 형태라 **US에서는** `Acquisition`·`Blank Check`도 제외 |
+| 정리매매·비정상 급락 (KR만) | KRX 일일 가격제한폭(±30%)을 벗어나는 전일 대비 등락률 `-35%` 이하, 또는 최근 10거래일 일봉 중 종가 대비 `-35%` 이하 급락 이력(정리매매는 여러 거래일 이어짐) |
+
+- 미국은 가격제한폭이 없어 등락률 기준은 KR에만 적용합니다.
+- 저가주(동전주)는 사용자가 요청하지 않아 이 기준으로 빼지 않습니다.
+- 같은 규칙이 미니앱 백엔드(`app.py` `scan_exclusion_reason`/`filter_scan_payload`)와 화면(`index.html` `scanExcluded`)에도 있어, 기존 JSON에 남은 종목도 화면에서 바로 걸러집니다.
+
 ## 구성
 
 | 파일 | 설명 |
@@ -70,6 +83,7 @@ python scan.py --market KR --limit 50 --outdir /tmp/scan-test   # 가벼운 검�
   "scanned": 3931,
   "totalCatalog": 4345,
   "failed": 414,
+  "excluded": {"total": 0, "spac": 0, "crash": 0, "items": []},
   "strong": [
     {"symbol": "254120.KQ", "name": "자비스", "price": 3100.0, "currency": "KRW",
      "changePct": 0.16, "score": 56, "buyHits": 4, "rsi": 22.1, "above100": false, "tier": "strong"}

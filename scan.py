@@ -37,6 +37,7 @@ import json
 import math
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -305,6 +306,44 @@ def clamp(v: float, lo: float = 0.0, hi: float = 100.0) -> float:
 
 
 # ---------------------------------------------------------------------------
+# Exclusion filter (user-approved 2026-12-29: drop SPACs and delisting crashes)
+#  1) SPAC: name has '스팩'/'기업인수목적' or the English word SPAC. US SPACs are
+#     named '... Acquisition Corp', so 'Acquisition'/'Blank Check' counts too (US only).
+#     English matches use word boundaries so 'Space' is not caught.
+#  2) Delisting / abnormal crash (KR only): KRX daily price limit is ±30%, so a
+#     daily drop <= -35% is outside the limit (정리매매·상장폐지 등). Delisting trading
+#     usually lasts several sessions, so a close-to-close drop <= -35% anywhere in
+#     the last 10 bars also excludes the symbol. US has no price limit -> not applied.
+#  Low-priced(동전주) stocks are NOT excluded unless they match the above.
+# ---------------------------------------------------------------------------
+KR_CRASH_PCT = -35.0
+KR_CRASH_LOOKBACK_BARS = 10
+_SPAC_KR_WORDS = ("스팩", "기업인수목적")
+_SPAC_LATIN_RE = re.compile(r"(?<![A-Za-z])SPAC(?![A-Za-z])", re.IGNORECASE)
+_US_SPAC_RE = re.compile(r"(?<![A-Za-z])(?:acquisition|blank\s+check)(?![A-Za-z])", re.IGNORECASE)
+
+
+def exclusion_reason(row: dict[str, Any], market: str) -> str | None:
+    """Return 'spac' | 'crash' if the scan row must be dropped, else None."""
+    name = str(row.get("name") or "").strip()
+    mkt = str(market or "").upper()
+    if any(w in name for w in _SPAC_KR_WORDS) or _SPAC_LATIN_RE.search(name):
+        return "spac"
+    if mkt == "US" and _US_SPAC_RE.search(name):
+        return "spac"
+    if mkt == "KR":
+        try:
+            cp = float(row.get("changePct"))
+        except (TypeError, ValueError):
+            cp = None
+        if cp is not None and cp <= KR_CRASH_PCT:
+            return "crash"
+        if row.get("_recentCrash"):
+            return "crash"
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Scoring (same as analyze_stock / api_scanner in app.py)
 # ---------------------------------------------------------------------------
 
@@ -339,6 +378,13 @@ def score_symbol(raw: dict[str, Any], name: str, exchange: str, vix_val: float, 
     b_hit = int(sum(1 for h in buy_hits if h))
 
     change_pct = raw.get("changePct", 0.0)
+    # KR: was there a single-day close-to-close drop <= -35% within the last 10 bars?
+    crash_recent = False
+    for i in range(max(1, n - KR_CRASH_LOOKBACK_BARS), n):
+        prev = closes[i - 1]
+        if prev > 0 and ((closes[i] - prev) / prev) * 100 <= KR_CRASH_PCT:
+            crash_recent = True
+            break
     trend_score = int(round(clamp(50 + ((price - (ma20[-1] or price)) / max(1e-6, ma20[-1] or price)) * 300 + (12 if above_100 else -10))))
     rev_score = int(round(clamp(100 - cur_rsi * 0.9 + (15 if cur_pb < 20 else 0))))
     vol20 = sum(vols[max(0, n - 20) :]) / max(1, len(vols[max(0, n - 20) :]))
@@ -372,6 +418,7 @@ def score_symbol(raw: dict[str, Any], name: str, exchange: str, vix_val: float, 
         "tier": tier,
         # internal, dropped before output
         "_asOf": last[0],
+        "_recentCrash": crash_recent,
     }
 
 
@@ -463,6 +510,25 @@ def run_scan(market: str, catalog_path: Path, outdir: Path, limit: int, workers:
     for r in results:
         r["tier"] = "strong" if (r["score"] >= 80 or r["buyHits"] >= 3) else ("review" if 70 <= r["score"] <= 79 else ("watch" if r["score"] >= 65 else "other"))
 
+    # Drop SPAC and delisting-crash symbols before building the published tiers.
+    kept: list[dict[str, Any]] = []
+    excluded: list[dict[str, Any]] = []
+    for r in results:
+        reason = exclusion_reason(r, market)
+        if reason:
+            excluded.append({"symbol": r["symbol"], "name": r["name"], "reason": reason, "changePct": r["changePct"], "tier": r["tier"]})
+        else:
+            kept.append(r)
+    results = kept
+    ex_spac = sum(1 for e in excluded if e["reason"] == "spac")
+    ex_crash = len(excluded) - ex_spac
+    if excluded:
+        print(
+            f"[{market}] excluded={len(excluded)} (spac={ex_spac}, crash={ex_crash}): "
+            + ", ".join(f"{e['symbol']} {e['name']} [{e['reason']}]" for e in excluded[:40]),
+            flush=True,
+        )
+
     strong = [r for r in results if r["tier"] == "strong"]
     review = [r for r in results if r["tier"] == "review"]
     near = [r for r in results if r["tier"] not in ("strong", "review")][:20]
@@ -491,6 +557,7 @@ def run_scan(market: str, catalog_path: Path, outdir: Path, limit: int, workers:
         "scanned": len(results),
         "totalCatalog": total_catalog,
         "failed": failed,
+        "excluded": {"total": len(excluded), "spac": ex_spac, "crash": ex_crash, "items": excluded},
         "strong": [public(r) for r in strong],
         "review": [public(r) for r in review],
         "near": [public(r) for r in near],
@@ -503,7 +570,7 @@ def run_scan(market: str, catalog_path: Path, outdir: Path, limit: int, workers:
     os.replace(tmp, target)
     print(
         f"[{market}] wrote {target} asOf={as_of} updatedAt={now_kst} scanned={len(results)} "
-        f"strong={len(strong)} review={len(review)} near={len(near)}",
+        f"strong={len(strong)} review={len(review)} near={len(near)} excluded={len(excluded)}",
         flush=True,
     )
     return True
